@@ -190,31 +190,86 @@ The tokenizer process saves its stream position after every shard and resumes ex
 
 # ---------------------------------------------------------------------------------------------------------------
 md("## 0 · Setup: GPU check, Drive, packages")
+md(r"""
+**Drive.** Checkpoints live on Google Drive so they survive the VM. The cell uses Colab's own `drive.mount` by default. If
+that fails with *"Access blocked: Authorization Error"* / *"credential propagation was unsuccessful"* (an open, account-specific
+Colab bug, googlecolab/colabtools#5944), use **rclone** instead; it does not use Colab's sign-in at all:
+1. On your own computer: install rclone (https://rclone.org/install/), run `rclone config` → `n` (new remote) → name `gdrive`
+   → storage `drive` → leave client id/secret empty → scope `1` (full access) → defaults → *auto config: yes* (a browser opens:
+   sign in with the Google account whose Drive you want) → not a shared drive → `y` → `q`.
+2. Print the config: `rclone config show gdrive` and copy everything it prints, including the `[gdrive]` line.
+3. In Colab: key icon (left sidebar) → *Add new secret* → name `RCLONE_CONF`, value = what you copied → enable *Notebook access*.
+The cell then mounts your Drive at the same path with rclone, and the rest of the notebook is unchanged. The secret is a
+token for your whole Drive: never paste it into a cell, a file or a shared notebook.
+""")
 code(r"""
-import subprocess, sys, os
+import subprocess, sys, os, time, json, configparser
 print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv"], capture_output=True, text=True).stdout)
+import torch   # check the GPU first, before any sign-in
+assert torch.cuda.is_available(), "Runtime -> Change runtime type -> G4 GPU (96 GB, recommended for qwen35-2b; A100/L4: use qwen35-0.8b)"
+cap = torch.cuda.get_device_capability()
+assert cap >= (8, 0), f"needs bf16 + Triton kernels (Ampere or newer); this GPU is sm{cap[0]}{cap[1]} (T4 is not supported)"
+print(torch.__version__, torch.cuda.get_device_name(0))
+
 try:
-    from google.colab import drive
-    drive.mount("/content/drive")
+    from google.colab import drive, userdata
     IN_COLAB = True
 except ImportError:
     IN_COLAB = False
     print("not running in Colab: using local paths")
+DRIVE_MODE = None
+def secret(name):
+    try: return userdata.get(name)
+    except Exception: return None
+if IN_COLAB and (os.path.ismount("/content/drive/MyDrive") or os.path.ismount("/content/drive")):
+    DRIVE_MODE = globals().get("DRIVE_MODE_SET", "colab"); print("Drive already mounted")
+elif IN_COLAB and secret("RCLONE_CONF"):
+    conf_txt = secret("RCLONE_CONF")
+    os.makedirs("/root/.config/rclone", exist_ok=True)
+    with open("/root/.config/rclone/rclone.conf", "w") as f: f.write(conf_txt)
+    os.chmod("/root/.config/rclone/rclone.conf", 0o600)
+    cp = configparser.ConfigParser(); cp.read_string(conf_txt); REMOTE = cp.sections()[0]
+    if subprocess.run(["which", "rclone"], capture_output=True).returncode:
+        !apt-get -qq install -y fuse3 > /dev/null 2>&1
+        !cd /tmp && curl -fsSLO https://downloads.rclone.org/rclone-current-linux-amd64.zip && unzip -qo rclone-current-linux-amd64.zip && cp rclone-*-linux-amd64/rclone /usr/local/bin/ && chmod 755 /usr/local/bin/rclone
+    os.makedirs("/content/drive/MyDrive", exist_ok=True)
+    subprocess.run(["rclone", "mount", f"{REMOTE}:", "/content/drive/MyDrive", "--daemon", "--vfs-cache-mode", "writes",
+                    "--vfs-write-back", "5s", "--dir-cache-time", "30s", "--drive-chunk-size", "256M",
+                    "--rc", "--rc-no-auth", "--log-file", "/content/rclone.log", "--log-level", "NOTICE"], check=True)
+    for _ in range(60):
+        if os.path.ismount("/content/drive/MyDrive"): break
+        time.sleep(1)
+    assert os.path.ismount("/content/drive/MyDrive"), "rclone mount failed: see /content/rclone.log"
+    DRIVE_MODE = DRIVE_MODE_SET = "rclone"; print(f"Drive mounted with rclone (remote '{REMOTE}')")
+elif IN_COLAB:
+    try:
+        drive.mount("/content/drive"); DRIVE_MODE = "colab"
+    except Exception as e:
+        raise RuntimeError("Colab could not mount Drive (a known account-specific Colab bug). Use the rclone option described "
+                           "above this cell: add the RCLONE_CONF secret, then run this cell again.") from e
+
+def flush_drive():
+    # make sure everything written to Drive is uploaded before the VM goes away
+    if DRIVE_MODE == "colab":
+        drive.flush_and_unmount()
+    elif DRIVE_MODE == "rclone":
+        for _ in range(4 * 3600):
+            r = subprocess.run(["rclone", "rc", "vfs/stats"], capture_output=True, text=True)
+            try: dc = json.loads(r.stdout)["diskCache"]; busy = dc["uploadsInProgress"] + dc["uploadsQueued"]
+            except Exception: busy = 0
+            if not busy: break
+            if _ % 60 == 0: print(f"waiting for {busy} Drive upload(s)...")
+            time.sleep(1)
+        if subprocess.run(["fusermount3", "-u", "/content/drive/MyDrive"]).returncode:
+            subprocess.run(["fusermount", "-u", "/content/drive/MyDrive"])
+        print("Drive uploads complete")
+
 !pip -q install -U flash-linear-attention datasets transformers lm-eval matplotlib soundfile pillow
 try:
     import transformers.models.qwen3_5   # Qwen3.5 support (vision tower + reference checks)
 except ImportError as e:
     raise RuntimeError("this transformers version has no Qwen3.5 support: restart the runtime after the pip install") from e
-try:  # optional: a HF token raises download rate limits (Colab: key icon on the left -> add HF_TOKEN)
-    from google.colab import userdata
-    os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
-except Exception:
-    pass
-import torch
-assert torch.cuda.is_available(), "Runtime -> Change runtime type -> G4 GPU (96 GB, recommended for qwen35-2b; A100/L4: use qwen35-0.8b)"
-cap = torch.cuda.get_device_capability()
-assert cap >= (8, 0), f"needs bf16 + Triton kernels (Ampere or newer); this GPU is sm{cap[0]}{cap[1]} (T4 is not supported)"
-print(torch.__version__, torch.cuda.get_device_name(0))
+if secret("HF_TOKEN"): os.environ["HF_TOKEN"] = secret("HF_TOKEN")   # optional: raises HF download rate limits
 """)
 
 md(r"""
@@ -575,8 +630,8 @@ else:
               "set COLAB_UNITS to your new balance, Runtime -> Run all.")
         if DISCONNECT_WHEN_PAUSED and "google.colab" in sys.modules:
             for name in list(PRODUCERS): PRODUCERS[name].terminate()   # producers resume from their saved position
-            from google.colab import drive, runtime
-            print("flushing Drive and releasing the GPU..."); drive.flush_and_unmount(); runtime.unassign()
+            from google.colab import runtime
+            print("flushing Drive and releasing the GPU..."); flush_drive(); runtime.unassign()
 """)
 
 md("## 7 · Training curves")
