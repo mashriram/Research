@@ -211,7 +211,7 @@ try:  # optional: a HF token raises download rate limits (Colab: key icon on the
 except Exception:
     pass
 import torch
-assert torch.cuda.is_available(), "Runtime -> Change runtime type -> GPU (H100 or A100 recommended; L4 works for the debug preset)"
+assert torch.cuda.is_available(), "Runtime -> Change runtime type -> G4 GPU (96 GB, recommended for qwen35-2b; A100/L4: use qwen35-0.8b)"
 cap = torch.cuda.get_device_capability()
 assert cap >= (8, 0), f"needs bf16 + Triton kernels (Ampere or newer); this GPU is sm{cap[0]}{cap[1]} (T4 is not supported)"
 print(torch.__version__, torch.cuda.get_device_name(0))
