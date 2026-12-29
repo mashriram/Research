@@ -7,6 +7,11 @@ def md(s): cells.append({"cell_type": "markdown", "metadata": {}, "source": s.st
 def code(s, hidden=False):
     meta = {"cellView": "form"} if hidden else {}
     cells.append({"cell_type": "code", "metadata": meta, "execution_count": None, "outputs": [], "source": s.strip("\n")})
+def guarded(src, keep=0):
+    """Run a post-training cell only once a trained model exists (keeps *Run all* clean when a session ends early)."""
+    lines = src.strip("\n").split("\n")
+    body = "\n".join("    " + l if l.strip() else l for l in lines[keep:])
+    return "\n".join(lines[:keep] + ["if not have_model(): print('no trained model yet: skipping this cell')", "else:", body])
 def embed(fn):
     code(f"%%writefile {fn}\n" + open(os.path.join(HERE, fn)).read())
 
@@ -31,15 +36,18 @@ What the finished model does with **one set of weights**:
 * **Images and audio through one shared encoder:** Qwen3.5's own vision tower encodes images *and* audio spectrograms
   (research note 9).
 
-**How to use it:** run the `debug` preset first (~1 GPU-hour), then pick `qwen35-2b`, enter your Colab units and the GPU's
-units/hour, and *Runtime → Run all*. The probe fits every stage to your budget.
-**After any disconnect, run all again:** every cell is idempotent and training resumes from Drive at the exact step.
+**How to use it:** pick the **G4** runtime (96 GB). Keep `PRESET="qwen35-2b"` (optionally run `debug` first as a ~20-min
+smoke test), enter the units Colab shows as available now (`COLAB_UNITS`), the units you plan to spend on the whole
+run across months (`PLANNED_UNITS`) and the GPU's units/hour, and *Runtime → Run all*. The probe sizes the run for
+`PLANNED_UNITS`; training stops by itself, safely saved on Drive, before this session's units run out.
+**After any disconnect, or next month, run all again** with the same `PRESET` and `RUN_NAME`: every cell is idempotent and
+training resumes from Drive at the exact step.
 
 ---
 
 ## Read this first: what "beat a 14B model" can and cannot mean here
 
-**Budget arithmetic.** 600 Colab units is a few dozen GPU-hours. Qwen3.5 was trained on tens of trillions of tokens; no
+**Budget arithmetic.** A few hundred Colab units is a few dozen GPU-hours. Qwen3.5 was trained on tens of trillions of tokens; no
 architecture lets a ~2B model re-learn that on this budget, and no ~2B model beats a 14B model *across the board*. Anyone
 claiming otherwise is mistaken.
 
@@ -63,15 +71,24 @@ The eval cell scores your model, the original Qwen3.5 and a 14B reference **with
 """)
 
 md(r"""
-## Budget: what 600 Colab units buys
+## Budget: units per month, one run across months
 
-Colab bills compute units per hour, and the rate depends on the GPU (the Resources panel shows it). At roughly 10–20
-units/hour, **600 units is about 30–60 GPU-hours**, far less than the full recipe below. The notebook handles this
-automatically: set `COLAB_UNITS` and `UNITS_PER_HOUR`, and the probe measures real tokens/s for every stage and shrinks all
-stages proportionally to fit, never below each stage's `min_tokens`. The fitted recipe is saved with the run.
+Colab bills compute units per hour, and the rate depends on the GPU (the Resources panel shows it). G4 (RTX PRO 6000
+Blackwell, 96 GB) is reported at about 10 units/hour, so Google AI Pro's 200 units/month is about 20 GPU-hours a month, far
+less than the full recipe below. Three settings handle this:
 
-In practice for `qwen35-2b` at ~40 GPU-hours: roughly 0.05B transfer, 0.5–1B KD, 0.2–0.5B unified, a short anneal, plus small
-multimodal stages. That is a reasonable budget for *conversion*; it is **not** a budget for teaching new knowledge. If the
+* `PLANNED_UNITS`: what the **whole run** may spend, across months (default 400 = this month + next). The probe measures
+  real tokens/s for every stage and shrinks all stages proportionally to fit, never below each stage's `min_tokens`. The
+  fitted recipe is saved with the run.
+* `COLAB_UNITS`: what Colab shows as **available right now**. Training stops by itself before these run out (keeping
+  `BUDGET_RESERVE` for the eval cells), saves a checkpoint, waits until it is on Drive, and exports `model_snapshot.pt`, a
+  usable model of the progress so far.
+* Next month: open the notebook, keep `PRESET` and `RUN_NAME`, set `COLAB_UNITS` to the new balance, *Run all*. It resumes at
+  the exact step. If you can spend more (or less) than planned, change `PLANNED_UNITS`: stages not started yet are re-sized;
+  finished and running stages are kept as they are.
+
+In practice for `qwen35-2b` at ~35 GPU-hours (400 units): roughly 0.05B transfer, 0.3–0.8B KD, 0.1–0.4B unified, a short
+anneal, plus small multimodal stages. That is a reasonable budget for *conversion*; it is **not** a budget for teaching new knowledge. If the
 fitter warns that even the minimums don't fit, use `qwen35-0.8b` or `MULTIMODAL=False`. With 2 TB of Drive,
 `KEEP_SHARDS=True` keeps the tokenized data so restarts and ablations reuse it.
 
@@ -204,19 +221,22 @@ md(r"""
 ## 1 · Configuration
 Edit here only. `PRESET`: **`qwen35-2b`** (recommended), `qwen35-0.8b` (cheaper), `qwen35-4b` (stronger start, ~2× cost),
 `convert-qwen3-1.7b` (the earlier attention → DEEPA conversion from Qwen3), `scratch-1b` (DEEPA from random init: a research
-baseline), or `debug` (whole pipeline with tiny token counts on Qwen3.5-0.8B; **run this first**).
+baseline), or `debug` (whole pipeline with tiny token counts on Qwen3.5-0.8B; optional smoke test; the correctness tests run anyway on the first session of a new run).
 `BASE`: `post-trained` starts from (and distills from) the instruction-tuned Qwen3.5, keeping its chat/reasoning behaviour;
 `base` uses the `-Base` checkpoint (cleaner for research, weaker at chat).
 """)
 code(r'''
 #@title Configuration
-PRESET = "debug"  #@param ["debug", "qwen35-2b", "qwen35-0.8b", "qwen35-4b", "convert-qwen3-1.7b", "scratch-1b"]
+PRESET = "qwen35-2b"  #@param ["debug", "qwen35-2b", "qwen35-0.8b", "qwen35-4b", "convert-qwen3-1.7b", "scratch-1b"]
 BASE = "post-trained"  #@param ["post-trained", "base"]
-RUN_NAME = "deepa1b-debug"  #@param {type:"string"}
+RUN_NAME = ""  #@param {type:"string"}
+#@markdown `RUN_NAME` empty = `deepa1b-<preset>`. Keep it the same to resume a run (next session, next month).
 DRIVE_ROOT = "/content/drive/MyDrive/deepa1b"  #@param {type:"string"}
 #@markdown **Budget.** Read *units/hour* for your GPU from Colab's Resources panel (top right, RAM/Disk widget).
-COLAB_UNITS = 600  #@param {type:"number"}
-UNITS_PER_HOUR = 0  #@param {type:"number"}
+#@markdown `COLAB_UNITS` = available now (this session stops before they run out); `PLANNED_UNITS` = the whole run, across months.
+COLAB_UNITS = 200  #@param {type:"number"}
+PLANNED_UNITS = 400  #@param {type:"number"}
+UNITS_PER_HOUR = 10  #@param {type:"number"}
 BUDGET_RESERVE = 0.15  #@param {type:"number"}
 #@markdown **Model.**
 MULTIMODAL = True  #@param {type:"boolean"}
@@ -230,7 +250,10 @@ KEEP_SHARDS = True  #@param {type:"boolean"}
 RUN_TESTS = True  #@param {type:"boolean"}
 RUN_PROBE = True  #@param {type:"boolean"}
 
-import os, json, torch
+import os, json, time, torch
+T_SESSION = globals().setdefault("T_SESSION", time.time())   # session clock for the unit budget (kept if this cell re-runs)
+PLANNED_UNITS = max(PLANNED_UNITS, COLAB_UNITS)
+RUN_NAME = RUN_NAME.strip() or f"deepa1b-{PRESET}" + ("-base" if BASE == "base" else "")
 if not os.path.isdir("/content/drive"): DRIVE_ROOT = os.path.abspath("deepa1b_runs")
 MEM = torch.cuda.get_device_properties(0).total_memory / 1e9
 SCALE = 1.0 if MEM > 70 else 0.5 if MEM > 35 else 0.25      # micro-batch scaling; global batch unchanged (more accumulation)
@@ -352,7 +375,7 @@ P = PRESETS[PRESET]
 for _s in P["stages"]: _s.setdefault("loss_chunk", LOSS_CHUNK)
 MM_ENCODER = dict(encoder=P["hf_init"] if P["init"] == "qwen35" else "google/siglip2-base-patch16-224", audio_seconds=20.48, n_mels=128)
 RUN_DIR = f"{DRIVE_ROOT}/runs/{RUN_NAME}"
-R = dict(init=P["init"], hf_init=P["hf_init"], pattern=PATTERN, mask_id=MASK_ID, stages=P["stages"],
+R = dict(preset=PRESET, base=BASE, init=P["init"], hf_init=P["hf_init"], pattern=PATTERN, mask_id=MASK_ID, stages=P["stages"],
          model_cfg=P.get("model_cfg"), model_over={"posenc": POSENC}, tokenizer=TOKENIZER, calibrate_tokens=2 ** 17,
          mm=MM_ENCODER, mm_mixes=MM_MIXES, data_root=f"{RUN_DIR}/data", drive_dir=RUN_DIR,
          local_dir=f"/content/ckpt/{RUN_NAME}" if os.path.isdir("/content") else f"{RUN_DIR}_local",
@@ -365,13 +388,21 @@ os.makedirs(RUN_DIR, exist_ok=True)
 saved = f"{RUN_DIR}/run_config.json"
 if os.path.exists(saved):   # a run keeps its recipe (incl. budget fitting) across sessions; change RUN_NAME to start a new one
     old = json.load(open(saved))
+    if (old.get("preset"), old.get("base")) not in ((PRESET, BASE), (None, None)):
+        raise ValueError(f"run '{RUN_NAME}' was started with PRESET={old.get('preset')!r} BASE={old.get('base')!r}; "
+                         "set those back to resume it, or choose a new RUN_NAME")
     if old["stages"] != json.loads(json.dumps(R["stages"])): print("NOTE: using the recipe saved when this run started")
     for k in ("stages", "pattern", "model_over", "budget_fitted"):
         if k in old: R[k] = old[k]
 json.dump(R, open(saved, "w"), indent=1)
 print(f"preset={PRESET} GPU={torch.cuda.get_device_name(0)} ({MEM:.0f} GB, micro-batch scale {SCALE}) run dir={RUN_DIR}")
-print(f"budget: {COLAB_UNITS} units" + (f" / {UNITS_PER_HOUR} per hour = {COLAB_UNITS / UNITS_PER_HOUR:.0f} GPU-hours" if UNITS_PER_HOUR else
-      "  -> set UNITS_PER_HOUR (Colab Resources panel) so the probe can fit the run to your budget"))
+HAS_CKPT = any(os.path.exists(f"{d}/LATEST.json") for d in (RUN_DIR, R["local_dir"]))
+if UNITS_PER_HOUR:
+    print(f"budget: this session {COLAB_UNITS} units = {COLAB_UNITS / UNITS_PER_HOUR:.1f} GPU-hours; "
+          f"whole run {PLANNED_UNITS} units = {PLANNED_UNITS / UNITS_PER_HOUR:.1f} GPU-hours  (reserve {BUDGET_RESERVE:.0%})")
+else:
+    print("budget: set UNITS_PER_HOUR (Colab Resources panel) so the run is sized to your units and stops before they run out")
+print("resuming an existing run" if HAS_CKPT else "new run")
 for s in R["stages"]:
     print(f"  {s['name']:9s} {s['kind']:9s} {s['tokens']/1e9:7.3f}B tok  seq {s['seq']}  teacher={s.get('teacher')}  mix={s['mix']}")
 ''', hidden=False)
@@ -384,7 +415,7 @@ embed("test_deepa1b.py")
 
 md("## 3 · Correctness tests (~3–5 min; tiny random models). Do not skip these on a new GPU or library version.")
 code(r"""
-if RUN_TESTS:
+if RUN_TESTS and not HAS_CKPT:   # once per run: a resumed run already passed them (saves units every session)
     !python test_deepa1b.py cuda 2>&1 | grep -E "PASS|skip|FAIL|Error|assert|ALL|Traceback"
 """)
 
@@ -447,57 +478,109 @@ else:
 """)
 
 md(r"""
-## 5 · (optional) Throughput probe → real ETA per stage
+## 5 · (optional) Throughput probe → real ETA per stage, run sized to `PLANNED_UNITS`
 It runs ~12 steps of every stage on your GPU (nothing is saved; costs ~15–25 min) and turns the measured tokens/s into
-hours. **With `UNITS_PER_HOUR` set, it then shrinks every stage proportionally so the whole run fits your units** (minus
-`BUDGET_RESERVE`), never below each stage's `min_tokens`, and saves the fitted recipe with the run. Skipped once a run has checkpoints.
+hours. **With `UNITS_PER_HOUR` set, it then shrinks every stage proportionally so the whole run fits `PLANNED_UNITS`**
+(minus `BUDGET_RESERVE`), never below each stage's `min_tokens`, and saves the fitted recipe and the measured speeds with the
+run. It runs once per run. On a resumed run, changing `PLANNED_UNITS` re-sizes only the stages that have not started yet,
+using the saved speeds (no new probe).
 """)
 code(r"""
 import gc, importlib; importlib.reload(D)
-if RUN_PROBE and not D.CkptManager(R["local_dir"], R["drive_dir"]).latest():
+FIT = R.get("budget_fitted") or {}
+BASE_TOKENS = FIT.get("base_tokens") or [st["tokens"] for st in R["stages"]]   # the recipe before any fitting
+
+def fit_budget(rate, first):
+    # keep stages < first as they are; scale stages >= first by one factor so the run fits PLANNED_UNITS
+    avail = PLANNED_UNITS / UNITS_PER_HOUR * (1 - BUDGET_RESERVE)
+    hrs = lambda st, tok: tok / rate[st["name"]] / 3600
+    fixed = sum(hrs(st, st["tokens"]) for st in R["stages"][:first])
+    later = list(zip(R["stages"][first:], BASE_TOKENS[first:]))
+    at = lambda f: fixed + sum(hrs(st, max(st.get("min_tokens", 0), b * f)) for st, b in later)
+    lo, hi = 0.0, 1.0
+    if at(1.0) <= avail: lo = 1.0
+    else:
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            if at(mid) <= avail: lo = mid
+            else: hi = mid
+    for st, b in later: st["tokens"] = float(max(st.get("min_tokens", 0), b * lo))
+    R["budget_fitted"] = {"factor": lo, "hours": at(lo), "units": PLANNED_UNITS, "units_per_hour": UNITS_PER_HOUR,
+                          "base_tokens": BASE_TOKENS, "rates": rate}
+    json.dump(R, open(f"{RUN_DIR}/run_config.json", "w"), indent=1)
+    print(f"\nBUDGET: {avail:.1f} GPU-hours for the whole run ({PLANNED_UNITS} units) -> "
+          + ("the full recipe fits" if lo == 1.0 else f"stages {first}+ scaled by {lo:.3f} (floors kept)") + f" = {at(lo):.1f} h")
+    for i, st in enumerate(R["stages"]):
+        print(f"  {st['name']:9s} {st['tokens']/1e9:7.3f}B tok  ≈ {hrs(st, st['tokens']):5.1f} h" + ("  (kept)" if i < first else ""))
+    if at(lo) > avail: print("WARNING: even the per-stage minimums exceed the budget: use qwen35-0.8b or set MULTIMODAL=False")
+
+def current_position():   # (stage index, step) of the newest checkpoint, local or Drive
+    keys = []
+    for d in (RUN_DIR, R["local_dir"]):
+        try: keys.append(tuple(json.load(open(f"{d}/LATEST.json"))["key"]))
+        except Exception: pass
+    return max(keys) if keys else (0, 0)
+
+if RUN_PROBE and not HAS_CKPT and not FIT.get("rates"):   # once per run; the speeds are saved with the fitted recipe
+    for st, b in zip(R["stages"], BASE_TOKENS): st["tokens"] = b      # measure against the unfitted recipe
     rows = []
     for i, st in enumerate(R["stages"]):
         t = D.Trainer(R); t.run(probe_steps=12, probe_stage=i); rec = t.last_rec
-        hours = st["tokens"] / rec["tok_s"] / 3600
-        rows.append((st["name"], rec["tok_s"], rec["mem_gb"], hours)); del t; gc.collect(); torch.cuda.empty_cache()
+        rows.append((st["name"], rec["tok_s"], rec["mem_gb"], st["tokens"] / rec["tok_s"] / 3600))
+        del t; gc.collect(); torch.cuda.empty_cache()
     print(f"\n{'stage':10s} {'tok/s':>9s} {'peak GB':>8s} {'hours':>7s}")
     for n, ts, mg, h in rows: print(f"{n:10s} {ts:9.0f} {mg:8.1f} {h:7.1f}")
     need = sum(r[3] for r in rows)
-    print(f"total ≈ {need:.1f} h on {torch.cuda.get_device_name(0)} ({need/24:.1f} days)  (first stage may read low: compile time)")
-    if UNITS_PER_HOUR:
-        avail = COLAB_UNITS / UNITS_PER_HOUR * (1 - BUDGET_RESERVE)
-        rate = {n: ts for n, ts, _, _ in rows}
-        hours_at = lambda f: sum(max(st.get("min_tokens", 0), st["tokens"] * f) / rate[st["name"]] / 3600 for st in R["stages"])
-        if need > avail:
-            lo, hi = 0.0, 1.0
-            for _ in range(60):
-                mid = (lo + hi) / 2
-                if hours_at(mid) <= avail: lo = mid
-                else: hi = mid
-            for st in R["stages"]: st["tokens"] = float(max(st.get("min_tokens", 0), st["tokens"] * lo))
-            R["budget_fitted"] = {"factor": lo, "hours": hours_at(lo), "units": COLAB_UNITS, "units_per_hour": UNITS_PER_HOUR}
-            json.dump(R, open(f"{RUN_DIR}/run_config.json", "w"), indent=1)
-            print(f"\nBUDGET: {avail:.0f} GPU-hours available -> stages scaled by {lo:.3f} (floors kept) = {hours_at(lo):.1f} h")
-            for st in R["stages"]: print(f"  {st['name']:9s} {st['tokens']/1e9:7.3f}B tok  ≈ {st['tokens']/rate[st['name']]/3600:5.1f} h")
-            if hours_at(lo) > avail: print("WARNING: even the per-stage minimums exceed the budget: use qwen35-0.8b or set MULTIMODAL=False")
-        else:
-            print(f"fits the budget ({avail:.0f} GPU-hours available)")
+    print(f"full recipe ≈ {need:.1f} h on {torch.cuda.get_device_name(0)} ({need/24:.1f} days)  (first stage may read low: compile time)")
+    if max(r[2] for r in rows) > 0.92 * MEM: print("WARNING: peak memory is close to the GPU's limit; a longer run may run out of memory")
+    if UNITS_PER_HOUR: fit_budget({n: ts for n, ts, _, _ in rows}, first=0)
+elif FIT.get("rates") and UNITS_PER_HOUR and FIT.get("units") != PLANNED_UNITS:
+    si, step = current_position()
+    print(f"PLANNED_UNITS changed {FIT.get('units')} -> {PLANNED_UNITS}: re-sizing stages not started yet")
+    fit_budget(FIT["rates"], first=si if step == 0 else si + 1)
+elif FIT:
+    print(f"run sized for {FIT['units']} units ≈ {FIT['hours']:.1f} GPU-hours (factor {FIT['factor']:.3f}); change PLANNED_UNITS to re-size")
 """)
 
 md(r"""
-## 6 · Train (resumes automatically)
+## 6 · Train (resumes automatically, stops before this session's units run out)
 Re-run this cell, or *Run all*, after any disconnect. It finds the newest complete checkpoint (local or Drive) and continues
-at the exact step. `SESSION_MINUTES>0` stops cleanly with a checkpoint before a known quota ends. Interrupting the cell
-(■) also saves a checkpoint first.
+at the exact step. With `UNITS_PER_HOUR` set it trains until `COLAB_UNITS` (minus `BUDGET_RESERVE`, and minus the time
+already used this session) is spent, then saves a checkpoint, waits until it is on Drive and exports `model_snapshot.pt`.
+With `DISCONNECT_WHEN_PAUSED` it then flushes Drive and releases the GPU, so an unattended session stops spending units.
+`SESSION_MINUTES>0` adds a tighter cap. Interrupting the cell (■) also saves a checkpoint first.
 """)
 code(r"""
-import importlib; importlib.reload(D)
-trainer = D.Trainer(R)
-model = trainer.run(stop_after_minutes=SESSION_MINUTES or None)
+#@title Train
+DISCONNECT_WHEN_PAUSED = True  #@param {type:"boolean"}
+import importlib, time, sys, glob; importlib.reload(D)
+have_model = lambda: bool(D.CkptManager(R["local_dir"], R["drive_dir"]).latest() or glob.glob(f"{RUN_DIR}/model_after_*.pt"))
+cap = SESSION_MINUTES or None
+if UNITS_PER_HOUR and COLAB_UNITS:
+    left = COLAB_UNITS / UNITS_PER_HOUR * 60 * (1 - BUDGET_RESERVE) - (time.time() - T_SESSION) / 60
+    cap = left if cap is None else min(cap, left)
+    print(f"this session: up to {max(left, 0) / 60:.1f} h of training, then save to Drive and stop "
+          f"(~{COLAB_UNITS * BUDGET_RESERVE:.0f} units kept in reserve)")
+if cap is not None and cap < 10:
+    print("fewer than 10 minutes of units left in this session: not starting. Nothing is lost; resume with more units.")
+else:
+    trainer = D.Trainer(R)
+    model = trainer.run(stop_after_minutes=cap)
+    if trainer.finished:
+        print("ALL STAGES DONE. Final model:", f"{RUN_DIR}/model_after_{R['stages'][-1]['name']}.pt")
+    else:
+        si, step = current_position()
+        print(f"PAUSED at stage {si} ('{R['stages'][si]['name']}'), step {step}. Checkpoint and model_snapshot.pt are on Drive: {RUN_DIR}\n"
+              f"To continue (e.g. next month): open this notebook, keep PRESET='{PRESET}' and RUN_NAME='{RUN_NAME}', "
+              "set COLAB_UNITS to your new balance, Runtime -> Run all.")
+        if DISCONNECT_WHEN_PAUSED and "google.colab" in sys.modules:
+            for name in list(PRODUCERS): PRODUCERS[name].terminate()   # producers resume from their saved position
+            from google.colab import drive, runtime
+            print("flushing Drive and releasing the GPU..."); drive.flush_and_unmount(); runtime.unassign()
 """)
 
 md("## 7 · Training curves")
-code(r"""
+code(guarded(r"""
 import json, matplotlib.pyplot as plt
 recs = [json.loads(l) for l in open(f"{RUN_DIR}/metrics.jsonl")]
 keys = [("at", "attention-transfer MSE"), ("ce", "train CE (AR)"), ("ce_bd", "train CE (diffusion)"),
@@ -509,7 +592,7 @@ for ax, (k, title) in zip(axs, keys):
         if pts: ax.plot(*zip(*pts), label=stg, marker="." if len(pts) < 30 else None)
     ax.set_title(title); ax.set_xlabel("tokens (B)"); ax.grid(alpha=.3)
 axs[0].legend(); plt.tight_layout(); plt.show()
-""")
+"""))
 
 md(r"""
 ## 8 · Generation: AR vs block diffusion vs self-speculative
@@ -518,7 +601,7 @@ cached engine (delta state + attention KV) turns the same passes/token into wall
 greedy AR; it is checked below. The speculative mode drafts a whole block in **one** diffusion pass and verifies it in one AR
 pass, so it beats AR as soon as more than 1 of 16 drafted tokens is accepted on average. An untrained model accepts ~1, so it reads < 1.0 until stage 3 has run.
 """)
-code(r"""
+code(guarded(r"""
 import importlib, glob, os; importlib.reload(D)
 from transformers import AutoTokenizer
 tok = AutoTokenizer.from_pretrained(TOKENIZER)
@@ -553,14 +636,14 @@ if gm.mm is not None:   # one shared encoder, two modalities
             out, st = D.generate_blocks(gm, ids, 48, bs=16, steps=1, verify=True, eos=gm.c.mm["tok"]["im_end"], mm_pos=Fp)
         print("=" * 100, f"\n{text}\n  model: {tok.decode(out[0, ids.shape[1]:]).split('<|im_end|>')[0]!r}\n  reference: {ref!r}"
               f"\n  ({st['tokens_per_pass']:.2f} tok/pass)")
-""")
+"""))
 
 md(r"""
 ## 9 · Benchmarks: your model vs the original vs a 14B reference (same harness, same settings)
 Uses EleutherAI's `lm-evaluation-harness`. `EVAL_LIMIT` caps examples per task for speed (set `None` for full, publishable
 numbers). A 14B reference needs ~30 GB in bf16 (H100/A100-80GB). Results are saved to Drive.
 """)
-code(r"""
+code(guarded(r"""
 #@title Evaluation
 EVAL_TASKS = {"arc_easy": 0, "arc_challenge": 25, "hellaswag": 10, "piqa": 0, "winogrande": 5, "mmlu": 5}  # task: few-shot
 EVAL_LIMIT = 300  #@param {type:"raw"}
@@ -592,7 +675,7 @@ if REFERENCE_14B:
 json.dump({"limit": EVAL_LIMIT, "fewshot": EVAL_TASKS, "results": table}, open(f"{RUN_DIR}/eval_{int(time.time())}.json", "w"), indent=1)
 names = list(table); print("\n" + "task".ljust(16) + "".join(n.split("/")[-1][:22].rjust(24) for n in names))
 for t in EVAL_TASKS: print(t.ljust(16) + "".join(f"{table[n][t]:24.4f}" for n in names))
-""")
+""", keep=5))
 
 md(r"""
 ## 10 · What to try next (each with a kill criterion, in the style of `RESEARCH_V2.md` §7)

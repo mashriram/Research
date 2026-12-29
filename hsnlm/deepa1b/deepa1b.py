@@ -1088,6 +1088,20 @@ class Trainer:
                    "state": dict(state), "rng": rng_state()},
                   (state["stage_idx"], state["step"]))
 
+    def _export(s, model, fname):
+        """bf16 weights + config, loadable with load_model(); written to Drive so it outlives the VM."""
+        path = os.path.join(s.R.get("drive_dir") or s.R["local_dir"], fname)
+        torch.save({"model": {k: v.to(torch.bfloat16) for k, v in model.state_dict().items() if "teacher_attn" not in k},
+                    "model_cfg": asdict(model.c)}, path + ".tmp")
+        os.replace(path + ".tmp", path); log(f"exported {path}")
+
+    def _pause(s, model, opt, state, why):
+        """Save a resumable checkpoint, wait until it is on Drive, and export a usable snapshot of the model so far."""
+        log(f"{why}: saving and stopping")
+        if opt is not None or state["step"] > 0: s._save(model, opt, state)
+        s.ck.wait()
+        if s.R.get("export_on_stop", True): s._export(model, "model_snapshot.pt")
+
     # -- main loop --------------------------------------------------------------------------------------------
     def run(s, probe_steps=0, probe_stage=0, stop_after_minutes=None, stop_after_steps=None):
         R, stages, dev = s.R, s.R["stages"], s.dev
@@ -1099,8 +1113,11 @@ class Trainer:
         else:
             state = {"stage_idx": probe_stage if probe_steps else 0, "step": 0, "tokens": 0, "train_time": 0.0, "data": {}}
             torch.manual_seed(R.get("seed", 0)); np.random.seed(R.get("seed", 0)); random.seed(R.get("seed", 0))
-        t_session = time.time(); model = None; fresh = False
+        t_session = time.time(); model = None; fresh = False; s.finished = False
+        out_of_time = lambda: stop_after_minutes is not None and time.time() - t_session > 60 * stop_after_minutes
         while state["stage_idx"] < len(stages):
+            if model is not None and out_of_time():   # budget ran out at a stage boundary (that state is already saved)
+                s._pause(model, None, state, "session time budget reached at a stage boundary"); return model
             st = stages[state["stage_idx"]]
             if model is None:
                 fresh = ck is None
@@ -1194,9 +1211,8 @@ class Trainer:
                     if not probe_steps and time.time() - last_ck > 60 * R.get("ckpt_minutes", 30):
                         s._save(model, opt, state); last_ck = time.time()
                     n_session = getattr(s, "_n_session", 0) + 1; s._n_session = n_session
-                    if (stop_after_minutes and time.time() - t_session > 60 * stop_after_minutes) or \
-                       (stop_after_steps and n_session >= stop_after_steps):
-                        log("session time budget reached: saving and stopping"); s._save(model, opt, state); s.ck.wait(); return model
+                    if out_of_time() or (stop_after_steps and n_session >= stop_after_steps):
+                        s._pause(model, opt, state, "session time budget reached"); return model
             except KeyboardInterrupt:
                 log("interrupted: saving checkpoint"); s._save(model, opt, state); s.ck.wait(); raise
             if probe_steps:
@@ -1207,10 +1223,8 @@ class Trainer:
             state = {**state, "stage_idx": state["stage_idx"] + 1, "step": 0}
             s._save(model, None, state)
             if hasattr(stream, "close"): stream.close()
-            if R.get("export_each_stage", True):
-                torch.save({"model": {k: v.to(torch.bfloat16) for k, v in model.state_dict().items() if "teacher_attn" not in k},
-                            "model_cfg": asdict(model.c)}, os.path.join(R.get("drive_dir") or R["local_dir"], f"model_after_{st['name']}.pt"))
-        s.ck.wait(); log("all stages done")
+            if R.get("export_each_stage", True): s._export(model, f"model_after_{st['name']}.pt")
+        s.ck.wait(); log("all stages done"); s.finished = not probe_steps
         return model
 
 # ----------------------------------------------------------------------------------------------------------------

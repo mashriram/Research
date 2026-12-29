@@ -1,7 +1,8 @@
 # DEEPA-1B: unified causal + block-diffusion LM with a shared image/audio encoder, on the DEEPA backbone (Colab training)
 
 **Open [`DEEPA_1B_Colab.ipynb`](DEEPA_1B_Colab.ipynb) in Colab.** It contains everything: the research rationale, the config, the
-embedded source, tests, data pipeline, training, generation and benchmarks. Run the `debug` preset first.
+embedded source, tests, data pipeline, training, generation and benchmarks. Use the **G4** runtime (96 GB); the default
+preset is `qwen35-2b` (`debug` is an optional ~20-min smoke test).
 
 **What is ours.** The architecture is DEEPA (3 sheaf-delta layers : 1 attention layer; β∈[0,2], decay 0.8+0.2σ, dyadic
 Householder mixer, SiLU output gate, ALiBi). Qwen3.5-2B only supplies initial weights: it is already a 3:1 hybrid, so each of
@@ -13,9 +14,14 @@ architecture change). Per-layer nMSE vs the Qwen layer: 2.93 → 0.24 on held-ou
 improved the calibration on the real Qwen3.5-0.8B, 0.245 → 0.17 in 30 steps; 1e-4 and above first undid it), self-distillation
 from the original Qwen3.5, unified AR + block diffusion, anneal from Qwen3.5-9B.
 
-**Budget.** Set `COLAB_UNITS` (e.g. 600) and `UNITS_PER_HOUR` (Colab's Resources panel shows it for your GPU). A probe
-measures real tokens/s per stage and scales every stage down to fit (never below each stage's `min_tokens`). 600 units is
-about 30–60 GPU-hours, enough to *convert* Qwen3.5-2B, not to pretrain.
+**Budget: one run across months.** `PLANNED_UNITS` sizes the whole run (default 400 = two months of Google AI Pro's 200
+units); `COLAB_UNITS` is what Colab shows as available now; `UNITS_PER_HOUR` comes from Colab's Resources panel (G4 is
+reported at ~10). A probe measures real tokens/s per stage once per run and scales every stage down to fit `PLANNED_UNITS`
+(never below each stage's `min_tokens`). Training stops before this session's units run out (keeping `BUDGET_RESERVE`),
+saves a checkpoint, waits until it is on Drive, exports `model_snapshot.pt` (a usable model of the progress so far), then
+flushes Drive and releases the GPU. Next month: same `PRESET` and `RUN_NAME`, new `COLAB_UNITS`, *Run all*; it resumes at
+the exact step. Changing `PLANNED_UNITS` later re-sizes only stages that have not started. ~35 GPU-hours is enough to
+*convert* Qwen3.5-2B (1.89B parameters, 1.38B non-embedding), not to pretrain.
 
 **Multimodal.** Qwen3.5's own vision tower encodes images (384 px, 144 tokens) *and* 20.48 s audio log-mel spectrograms
 (fed as a 128×2048 picture, 256 tokens, plus a learned audio-modality vector). Stages `mm_align` (audio vector + tower
